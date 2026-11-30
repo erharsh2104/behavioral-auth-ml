@@ -97,6 +97,65 @@ This project implements keystroke dynamics as a behavioral biometric, providing:
 └──────────────┘  └──────────────┘  └──────────────┘
 ```
 
+### Architectural Overview
+
+The system is a **single-process, layered Streamlit application**. The only code that runs in the user's browser is the keystroke-capture widget; everything else (UI, authentication logic, ML) runs server-side in Python.
+
+| Layer | Responsibility | Implemented in |
+|-------|----------------|----------------|
+| **Capture (browser)** | Measure `keydown`/`keyup` timing, compute 13 features, hand them to Python | JavaScript widget inside `keystroke_widget()` in `app.py` |
+| **Application (server)** | Page routing, password verification, 2FA decision, visualisation | `app.py` (Streamlit) |
+| **Intelligence** | Feature scaling, RF + SVM ensemble, confidence scoring | `ml_model.py` → `BehavioralAuthModel` |
+| **Persistence** | User records, password hashes, keystroke samples, trained model | `data_manager.py` → `data/users.json`, `models/behavioral_auth_model.pkl` |
+
+### Component Diagram
+
+```mermaid
+flowchart LR
+    subgraph Browser["Browser (client)"]
+        direction TB
+        U([User typing]) --> W["Keystroke widget<br/>(HTML + JS)<br/>keydown / keyup<br/>performance.now()"]
+        W --> F["Feature extraction<br/>13 timing features"]
+    end
+
+    subgraph Server["Streamlit server (Python)"]
+        direction TB
+        APP["app.py<br/>UI + routing + 2FA decision"]
+        DM["data_manager.py<br/>DataManager"]
+        ML["ml_model.py<br/>BehavioralAuthModel"]
+        APP <--> DM
+        APP <--> ML
+        DM -- "build_dataset() → X, y" --> ML
+    end
+
+    subgraph Storage["Storage"]
+        J[("data/users.json<br/>users, SHA-256 hashes,<br/>keystroke samples")]
+        P[("models/*.pkl<br/>RF + SVM + scaler<br/>+ label encoder")]
+        S[("st.session_state<br/>in-memory")]
+    end
+
+    F -- "URL query params<br/>ks_key / ks_json" --> APP
+    DM <--> J
+    ML <--> P
+    APP <--> S
+```
+
+### Machine-Learning Pipeline
+
+```mermaid
+flowchart TD
+    A["Raw keystroke events<br/>(dwell, flight per key)"] --> B["13-feature vector"]
+    B --> C["StandardScaler<br/>(fit on training split only)"]
+    C --> D["Random Forest<br/>100 trees, balanced class weights"]
+    C --> E["SVM<br/>RBF kernel, C=10, probability=True"]
+    D -- "P_rf(user)" --> G["Weighted ensemble<br/>0.6 × P_rf + 0.4 × P_svm"]
+    E -- "P_svm(user)" --> G
+    G --> H["argmax → predicted user<br/>+ confidence per user"]
+    H --> I{"predicted == claimed<br/>AND claimed confidence ≥ 45%?"}
+    I -- Yes --> J["Behavioural factor PASSED"]
+    I -- No --> K["Behavioural factor FAILED"]
+```
+
 ### Module Descriptions
 
 **app.py (Main Application)**
@@ -122,6 +181,152 @@ This project implements keystroke dynamics as a behavioral biometric, providing:
 - Simulates 4 users (Alice, Bob, Charlie, Diana) with distinct typing personas
 - Generates 15 realistic samples per user using statistical distributions
 - Automatic model training after data generation
+
+### Data Model
+
+```mermaid
+erDiagram
+    USERS_JSON ||--o{ USER : contains
+    USER ||--o{ SAMPLE : has
+    USER {
+        string username PK
+        string created "ISO timestamp"
+        string password_hash "SHA-256"
+    }
+    SAMPLE {
+        string timestamp "ISO timestamp"
+        string text "typed phrase"
+        object features "13 numeric features"
+    }
+```
+
+### Project Structure
+
+```
+behavioral-auth-ml-main/
+├── app.py               # Streamlit UI, JS keystroke widget, page routing, 2FA logic
+├── ml_model.py          # BehavioralAuthModel: scaler + RF + SVM ensemble, persistence
+├── data_manager.py      # DataManager: JSON storage, sample CRUD, dataset builder
+├── seed_demo.py         # Generates 4 demo users and trains the model
+├── requirements.txt     # Python dependencies
+├── .streamlit/
+│   └── config.toml      # Streamlit configuration
+├── data/
+│   └── users.json       # Users, password hashes, keystroke samples
+└── models/
+    └── behavioral_auth_model.pkl   # Trained ensemble (created by training)
+```
+
+## Workflow
+
+The system has three phases — **Enrollment → Training → Authentication** — plus an optional **Attack Simulation** phase for evaluating security.
+
+```mermaid
+flowchart LR
+    R["1. Register<br/>create account +<br/>capture ≥10 samples"] --> T["2. Train<br/>build dataset,<br/>fit RF + SVM"]
+    T --> A["3. Authenticate<br/>password + typing<br/>rhythm"]
+    T --> X["4. Attack Test<br/>measure FAR with<br/>simulated impostors"]
+    A -. "new users / more samples" .-> R
+```
+
+### Phase 1 — Enrollment (Register User page)
+
+1. The user submits a **username and password** (min. 4 characters, no spaces). `DataManager.register_user()` creates the record and `store_password()` saves the **SHA-256 hash**; the plaintext is never stored.
+2. The user types the target phrase **`the quick brown fox jumps`** in the capture widget. The widget records a dwell time (key held) and a flight time (gap between keys) for every keystroke.
+3. The *Analyse* button unlocks only when the typed text matches the phrase exactly. It discards implausible timings (dwell outside 5–2000 ms, flight outside 5–3000 ms), requires at least 8 valid keystrokes, and computes the 13 features.
+4. The features are written to the URL query parameters (`ks_key`, `ks_json`). On the next Streamlit rerun, `keystroke_widget()` reads them and keeps them in `st.session_state`.
+5. Clicking **Save This Sample** calls `DataManager.add_sample()`, which appends the feature vector to `data/users.json`. Steps 2–5 repeat until the user has **10 samples**.
+
+### Phase 2 — Model Training (Train Model page)
+
+```mermaid
+sequenceDiagram
+    actor Admin as User
+    participant App as app.py
+    participant DM as DataManager
+    participant ML as BehavioralAuthModel
+    participant FS as models/*.pkl
+
+    Admin->>App: Click "Train Model Now"
+    App->>App: Check ≥ 2 users with ≥ 5 samples each
+    App->>DM: build_dataset()
+    DM-->>App: X (n × 13), y (usernames)
+    App->>ML: train(X, y, n_estimators, test_size)
+    ML->>ML: Label-encode y, stratified train/test split
+    ML->>ML: Fit StandardScaler on train split
+    ML->>ML: Fit Random Forest and SVM
+    ML->>ML: Evaluate 0.6·RF + 0.4·SVM on test split
+    ML->>FS: pickle.dump(rf, svm, scaler, encoder, threshold)
+    ML-->>App: accuracy, confusion matrix, feature importance
+    App-->>Admin: Metrics + charts
+```
+
+### Phase 3 — Authentication (Authenticate page)
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant JS as Browser widget (JS)
+    participant App as app.py (Streamlit)
+    participant DM as DataManager
+    participant ML as BehavioralAuthModel
+
+    User->>App: Select username, enter password
+    User->>JS: Type the target phrase
+    JS->>JS: Capture dwell / flight times
+    User->>JS: Click "Analyse"
+    JS->>App: 13 features via URL query params
+    User->>App: Click "Verify My Identity"
+
+    par Factor 1 - knowledge
+        App->>DM: get_password(username)
+        DM-->>App: stored SHA-256 hash
+        App->>App: SHA256(entered) == stored ?
+    and Factor 2 - behaviour
+        App->>ML: predict(features, claimed_user)
+        ML-->>App: predicted user + probabilities
+        App->>App: predicted == claimed AND confidence ≥ 45% ?
+    end
+
+    alt Both factors pass
+        App-->>User: ACCESS GRANTED
+    else Either factor fails
+        App-->>User: ACCESS DENIED (reason shown)
+    end
+```
+
+Decision logic:
+
+```mermaid
+flowchart TD
+    S([Username + password + typed phrase]) --> P{"Layer 1<br/>SHA-256(password) == stored hash?"}
+    S --> B{"Layer 2<br/>ML predicts claimed user<br/>with confidence ≥ 45%?"}
+    P -- Yes --> P1["Password factor PASSED"]
+    P -- No --> D1["Password factor FAILED"]
+    B -- Yes --> B1["Behaviour factor PASSED"]
+    B -- No --> D2["Behaviour factor FAILED"]
+    P1 --> G{"Both passed?"}
+    B1 --> G
+    D1 --> X(["ACCESS DENIED"])
+    D2 --> X
+    G -- Yes --> OK(["ACCESS GRANTED"])
+    G -- No --> X
+```
+
+Both factors are always evaluated and reported separately, so the result screen shows exactly which layer failed (for example *wrong password*, or *typing matched 'Bob' not 'Alice'*). Every attempt is appended to the in-memory `auth_history`.
+
+### Phase 4 — Attack Simulation (Attack Test page)
+
+The simulator runs synthetic feature vectors against a chosen target user and reports the **False Acceptance Rate (FAR)**:
+
+| Attack type | How the synthetic features are generated |
+|-------------|-------------------------------------------|
+| Brute force | Uniformly random timing values |
+| Impostor | Persona of a *different* enrolled user |
+| Replay | Target's persona with ±5 ms noise on mean dwell/flight |
+| Mimicry | Target's persona with ±20 ms noise on mean/std dwell and flight |
+
+FAR < 5 % is rated **Secure**, < 20 % **Moderate**, and anything higher **Critical**.
 
 ## Installation & Setup
 
